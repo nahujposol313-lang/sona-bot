@@ -39,6 +39,12 @@ def download(file_id):
     return requests.get(f"{FILES}/{path}", timeout=180).content, path
 
 
+def ok(r):
+    if r.status_code >= 400:
+        raise RuntimeError(f"Supabase {r.status_code}: {r.text[:300]}")
+    return r
+
+
 def put_obj(path, data, ctype):
     r = requests.post(
         f"{SB}/storage/v1/object/music/{path}",
@@ -46,7 +52,7 @@ def put_obj(path, data, ctype):
         headers={**H, "Content-Type": ctype, "x-upsert": "true"},
         timeout=180,
     )
-    r.raise_for_status()
+    ok(r)
 
 
 def del_obj(path):
@@ -92,7 +98,7 @@ def add_song(chat, msg):
         json={"title": title, "artist": artist, "audio_path": apath, "cover_path": cover},
         timeout=30,
     )
-    r.raise_for_status()
+    ok(r)
     sid = r.json()[0]["id"]
     last[chat] = (sid, cover, time.time())
     who = f"{artist} — " if artist else ""
@@ -104,9 +110,9 @@ def got_photo(chat, msg):
     l = last.get(chat)
     if l and time.time() - l[2] < WINDOW:
         new = save_cover(fid)
-        requests.patch(
+        ok(requests.patch(
             f"{SB}/rest/v1/songs?id=eq.{l[0]}", headers=H, json={"cover_path": new}, timeout=30
-        ).raise_for_status()
+        ))
         del_obj(l[1])
         last.pop(chat, None)
         say(chat, "🖼 Обложка добавлена")
@@ -116,9 +122,9 @@ def got_photo(chat, msg):
 
 
 def cmd_list(chat):
-    rows = requests.get(
+    rows = ok(requests.get(
         f"{SB}/rest/v1/songs?select=id,title,artist&order=id.desc&limit=30", headers=H, timeout=30
-    ).json()
+    )).json()
     say(chat, "\n".join(f"{r['id']}. {r['artist']} — {r['title']}" for r in rows) or "Пока пусто")
 
 
@@ -126,9 +132,9 @@ def cmd_del(chat, arg):
     if not arg.isdigit():
         say(chat, "Напиши: /del номер")
         return
-    rows = requests.get(
+    rows = ok(requests.get(
         f"{SB}/rest/v1/songs?id=eq.{arg}&select=audio_path,cover_path", headers=H, timeout=30
-    ).json()
+    )).json()
     if not rows:
         say(chat, "Нет такой песни")
         return
