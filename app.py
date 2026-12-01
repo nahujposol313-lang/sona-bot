@@ -1,5 +1,6 @@
 import os
 import time
+import traceback
 import mimetypes
 import threading
 
@@ -28,7 +29,9 @@ def tg(method, **params):
 
 
 def say(chat, text):
-    tg("sendMessage", chat_id=chat, text=text)
+    r = tg("sendMessage", chat_id=chat, text=str(text)[:4000])
+    if not r.get("ok"):
+        print("sendMessage failed:", r, flush=True)
 
 
 def download(file_id):
@@ -151,11 +154,16 @@ def process(u):
     if not chat:
         return
     text = (msg.get("text") or "").strip()
+    print(f"[update] from={uid} owner={OWNER} text={text[:40]!r}", flush=True)
     if text.startswith("/start"):
         tail = "Ты владелец, присылай песни." if uid == OWNER else "Впиши этот ID в OWNER_ID на Render."
         say(chat, f"Твой Telegram ID: {uid}\n{tail}")
         return
     if uid != OWNER:
+        say(chat, f"Это не твой бот. Твой ID {uid}, а в OWNER_ID на Render записано {OWNER}.")
+        return
+    if text.startswith("/ping"):
+        say(chat, "pong ✅ бот жив и узнаёт тебя")
         return
     try:
         doc = msg.get("document") or {}
@@ -170,7 +178,15 @@ def process(u):
         else:
             say(chat, "Пришли аудиофайл. Фото станет обложкой. /list — список, /del N — удалить.")
     except Exception as e:
+        traceback.print_exc()
         say(chat, f"Ошибка: {e}")
+
+
+def safe_process(u):
+    try:
+        process(u)
+    except Exception:
+        traceback.print_exc()
 
 
 @app.post("/hook")
@@ -184,7 +200,7 @@ def hook():
     seen.add(uid)
     if len(seen) > 500:
         seen.clear()
-    threading.Thread(target=process, args=(u,), daemon=True).start()
+    threading.Thread(target=safe_process, args=(u,), daemon=True).start()
     return "ok"
 
 
