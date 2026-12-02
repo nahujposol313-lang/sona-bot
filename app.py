@@ -216,7 +216,11 @@ def hook():
     seen.add(uid)
     if len(seen) > 500:
         seen.clear()
-    threading.Thread(target=safe_process, args=(u,), daemon=True).start()
+    print(f"[hook] получил update {uid}", flush=True)
+    # Отвечаем прямо внутри запроса: на бесплатном Render фоновые потоки
+    # после ответа серверу могут «замирать», и бот молчит.
+    safe_process(u)
+    print(f"[hook] update {uid} обработан", flush=True)
     return "ok"
 
 
