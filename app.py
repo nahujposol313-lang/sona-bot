@@ -1,4 +1,5 @@
 import os
+import socket
 import time
 import traceback
 import mimetypes
@@ -6,6 +7,11 @@ import threading
 
 import requests
 from flask import Flask, request
+import urllib3.util.connection as urllib3_cn
+
+# Только IPv4: на бесплатном Render соединения по IPv6 иногда зависают
+urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
+SESSION = requests.Session()
 
 TOKEN = os.environ["BOT_TOKEN"]
 OWNER = int(os.environ.get("OWNER_ID", "0") or 0)
@@ -25,7 +31,17 @@ seen, pending, last = set(), {}, {}
 
 
 def tg(method, **params):
-    return requests.post(f"{API}/{method}", json=params, timeout=30).json()
+    t0 = time.time()
+    last = None
+    for attempt in (1, 2):
+        try:
+            r = SESSION.post(f"{API}/{method}", json=params, timeout=(5, 25))
+            print(f"[tg] {method} -> {r.status_code} за {time.time() - t0:.1f}с", flush=True)
+            return r.json()
+        except Exception as e:
+            last = e
+            print(f"[tg] {method} попытка {attempt} не удалась через {time.time() - t0:.1f}с: {e!r}", flush=True)
+    raise last
 
 
 def say(chat, text):
