@@ -114,7 +114,7 @@ def add_song(chat, msg):
     r = requests.post(
         f"{SB}/rest/v1/songs",
         headers={**H, "Prefer": "return=representation"},
-        json={"title": title, "artist": artist, "audio_path": apath, "cover_path": cover},
+        json={"title": title, "artist": artist, "audio_path": apath, "cover_path": cover, "duration": a.get("duration")},
         timeout=30,
     )
     ok(r)
