@@ -1,4 +1,5 @@
 import os
+import re
 import socket
 import time
 import traceback
@@ -24,6 +25,10 @@ FILES = f"https://api.telegram.org/file/bot{TOKEN}"
 H = {"apikey": KEY}
 if KEY.startswith("eyJ"):  # старые ключи (JWT) нужно слать и в Authorization
     H["Authorization"] = f"Bearer {KEY}"
+MENU = {"keyboard": [["💿 Добавить альбом", "👤 Профиль"], ["📋 Список"]], "resize_keyboard": True}
+DONE_KB = {"keyboard": [["✅ Готово"]], "resize_keyboard": True}
+PLAYER = os.environ.get("PLAYER_URL", "")
+ALB = {}  # chat -> состояние добавления альбома
 WINDOW = 180  # секунд: за это время фото и песню можно прислать в любом порядке
 
 app = Flask(__name__)
@@ -44,8 +49,11 @@ def tg(method, **params):
     raise last
 
 
-def say(chat, text):
-    r = tg("sendMessage", chat_id=chat, text=str(text)[:4000])
+def say(chat, text, kb=None):
+    params = {"chat_id": chat, "text": str(text)[:4000]}
+    if kb:
+        params["reply_markup"] = kb
+    r = tg("sendMessage", **params)
     if not r.get("ok"):
         print("sendMessage failed:", r, flush=True)
 
@@ -86,16 +94,17 @@ def save_cover(file_id):
     return path
 
 
-def add_song(chat, msg):
+def add_song(chat, msg, al=None):
     a = msg.get("audio") or msg.get("document")
-    title, artist = a.get("title"), a.get("performer") or ""
+    title, artist = a.get("title"), a.get("performer") or (al["artist"] if al else "")
     if not title:
         name = os.path.splitext(a.get("file_name") or "")[0]
         if " - " in name:
             artist, title = [x.strip() for x in name.split(" - ", 1)]
         else:
             title = name or "Без названия"
-    say(chat, f"Загружаю: {title}…")
+    if not al:
+        say(chat, f"Загружаю: {title}…")
     data, tpath = download(a["file_id"])
     ext = os.path.splitext(tpath)[1] or ".mp3"
     apath = f"a/{int(time.time() * 1000)}{ext}"
@@ -104,7 +113,9 @@ def add_song(chat, msg):
     cover = None
     p = pending.pop(chat, None)
     try:
-        if p and time.time() - p[1] < WINDOW:
+        if al:
+            pass
+        elif p and time.time() - p[1] < WINDOW:
             cover = save_cover(p[0])
         elif a.get("thumbnail"):
             cover = save_cover(a["thumbnail"]["file_id"])
@@ -114,17 +125,28 @@ def add_song(chat, msg):
     r = requests.post(
         f"{SB}/rest/v1/songs",
         headers={**H, "Prefer": "return=representation"},
-        json={"title": title, "artist": artist, "audio_path": apath, "cover_path": cover, "duration": a.get("duration")},
+        json={"title": title, "artist": artist, "audio_path": apath, "cover_path": cover, "duration": a.get("duration"), "album_id": al["id"] if al else None, "track_no": msg.get("message_id") if al else None},
         timeout=30,
     )
     ok(r)
     sid = r.json()[0]["id"]
     last[chat] = (sid, cover, time.time())
     who = f"{artist} — " if artist else ""
-    say(chat, f"✅ Добавлено: {who}{title}\nНомер: {sid}. Свою обложку можно прислать фото сейчас.")
+    if al:
+        al["count"] += 1
+        say(chat, f"✅ {al['count']}. {title}")
+    else:
+        say(chat, f"✅ Добавлено: {who}{title}\nНомер: {sid}. Свою обложку можно прислать фото сейчас.")
 
 
-def got_photo(chat, msg):
+def got_photo(chat, msg, al=None):
+    if al:
+        new = save_cover(msg["photo"][-1]["file_id"])
+        ok(requests.patch(f"{SB}/rest/v1/albums?id=eq.{al['id']}", headers=H, json={"cover_path": new}, timeout=30))
+        del_obj(al.get("cover"))
+        al["cover"] = new
+        say(chat, "🖼 Обложка альбома добавлена")
+        return
     fid = msg["photo"][-1]["file_id"]
     l = last.get(chat)
     if l and time.time() - l[2] < WINDOW:
@@ -163,6 +185,53 @@ def cmd_del(chat, arg):
     say(chat, "🗑 Удалено")
 
 
+def new_album(chat, text):
+    parts = re.split(r"\s+[—-]\s+", text, maxsplit=1)
+    title, artist = parts[0].strip(), (parts[1].strip() if len(parts) > 1 else "")
+    r = ok(requests.post(f"{SB}/rest/v1/albums", headers={**H, "Prefer": "return=representation"},
+                         json={"title": title, "artist": artist}, timeout=30))
+    ALB[chat] = {"id": r.json()[0]["id"], "title": title, "artist": artist, "count": 0, "cover": None}
+    say(chat, f"💿 Альбом «{title}» создан.\nТеперь пересылай треки (можно сразу пачкой) и фото обложки.\nКогда закончишь, нажми «✅ Готово».", DONE_KB)
+
+
+def finish_album(chat):
+    st = ALB.pop(chat, None)
+    if st and st.get("id"):
+        say(chat, f"✅ Альбом «{st['title']}» готов: {st['count']} треков.\nОн уже в плеере: Медиатека → Альбомы.", MENU)
+    else:
+        say(chat, "Ок 👌", MENU)
+
+
+def cmd_profile(chat):
+    songs = ok(requests.get(f"{SB}/rest/v1/songs?select=duration", headers=H, timeout=30)).json()
+    albums = ok(requests.get(f"{SB}/rest/v1/albums?select=id,title,artist&order=id.desc&limit=10", headers=H, timeout=30)).json()
+    total = sum(x.get("duration") or 0 for x in songs)
+    lines = [f"👤 Профиль\nПесен: {len(songs)}\nАльбомов: {len(albums)}\nОбщее время: {total // 3600} ч {total % 3600 // 60} мин"]
+    if albums:
+        lines.append("\nПоследние альбомы (удалить: /delalbum номер):")
+        lines += [f"{x['id']}. {x['title']} — {x['artist']}" for x in albums]
+    if PLAYER:
+        lines.append(f"\nПлеер: {PLAYER}")
+    say(chat, "\n".join(lines), MENU)
+
+
+def cmd_delalbum(chat, arg):
+    if not arg.isdigit():
+        say(chat, "Напиши: /delalbum номер")
+        return
+    songs = ok(requests.get(f"{SB}/rest/v1/songs?album_id=eq.{arg}&select=audio_path", headers=H, timeout=30)).json()
+    al = ok(requests.get(f"{SB}/rest/v1/albums?id=eq.{arg}&select=cover_path", headers=H, timeout=30)).json()
+    if not al:
+        say(chat, "Нет такого альбома")
+        return
+    for x in songs:
+        del_obj(x["audio_path"])
+    del_obj(al[0]["cover_path"])
+    requests.delete(f"{SB}/rest/v1/songs?album_id=eq.{arg}", headers=H, timeout=30)
+    requests.delete(f"{SB}/rest/v1/albums?id=eq.{arg}", headers=H, timeout=30)
+    say(chat, f"🗑 Альбом удалён вместе с треками ({len(songs)})")
+
+
 def process(u):
     msg = u.get("message") or {}
     chat = msg.get("chat", {}).get("id")
@@ -173,7 +242,7 @@ def process(u):
     print(f"[update] from={uid} owner={OWNER} text={text[:40]!r}", flush=True)
     if text.startswith("/start"):
         tail = "Ты владелец, присылай песни." if uid == OWNER else "Впиши этот ID в OWNER_ID на Render."
-        say(chat, f"Твой Telegram ID: {uid}\n{tail}")
+        say(chat, f"Твой Telegram ID: {uid}\n{tail}", MENU if uid == OWNER else None)
         return
     if uid != OWNER:
         say(chat, f"Это не твой бот. Твой ID {uid}, а в OWNER_ID на Render записано {OWNER}.")
@@ -182,17 +251,33 @@ def process(u):
         say(chat, "pong ✅ бот жив и узнаёт тебя")
         return
     try:
+        st = ALB.get(chat)
+        al = st if st and st.get("id") else None
         doc = msg.get("document") or {}
-        if msg.get("audio") or doc.get("mime_type", "").startswith("audio/"):
-            add_song(chat, msg)
-        elif msg.get("photo"):
-            got_photo(chat, msg)
-        elif text.startswith("/list"):
+        is_audio = msg.get("audio") or doc.get("mime_type", "").startswith("audio/")
+        if text == "💿 Добавить альбом" or text.startswith("/album"):
+            ALB[chat] = {"wait": True}
+            say(chat, "Как называется альбом? Напиши так:\nНазвание — Исполнитель\nНапример: AMEN — Icegergert", DONE_KB)
+        elif text == "✅ Готово" or text.startswith("/done"):
+            finish_album(chat)
+        elif text == "👤 Профиль":
+            cmd_profile(chat)
+        elif text == "📋 Список" or text.startswith("/list"):
             cmd_list(chat)
+        elif text.startswith("/delalbum"):
+            cmd_delalbum(chat, text[9:].strip())
         elif text.startswith("/del"):
             cmd_del(chat, text[4:].strip())
+        elif text.startswith("/menu"):
+            say(chat, "Меню 👇", MENU)
+        elif st and st.get("wait") and text and not text.startswith("/"):
+            new_album(chat, text)
+        elif is_audio:
+            add_song(chat, msg, al)
+        elif msg.get("photo"):
+            got_photo(chat, msg, al)
         else:
-            say(chat, "Пришли аудиофайл. Фото станет обложкой. /list — список, /del N — удалить.")
+            say(chat, "Выбери действие в меню 👇 или пришли аудиофайл.", MENU)
     except Exception as e:
         traceback.print_exc()
         say(chat, f"Ошибка: {e}")
