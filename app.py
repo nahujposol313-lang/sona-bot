@@ -58,7 +58,7 @@ def db_post(table, payload, representation=False):
     headers = {**H}
     if representation:
         headers["Prefer"] = "return=representation"
-    return ok(requests.post(f"{SB}/rest/v1/{table}", headers=headers, json=payload, timeout=30)).json()
+    return (lambda response: response.json() if response.content else None)(ok(requests.post(f"{SB}/rest/v1/{table}", headers=headers, json=payload, timeout=30)))
 
 
 def db_patch(path, payload):
