@@ -128,7 +128,7 @@ def api_pair():
     if not (login.isdigit() and len(login) == 6 and code.isdigit() and len(code) == 6):
         return {"error": "Проверь логин и код."}, 400
     try:
-        rows = db_get(f"sona_accounts?login=eq.{login}&select=id,pair_code_hash,pair_code_expires")
+        rows = db_get(f"sona_accounts?login=eq.{login}&select=id,pair_code_hash,pair_code_expires,login")
         if not rows:
             return {"error": "Неверный логин или код."}, 401
         account = rows[0]
