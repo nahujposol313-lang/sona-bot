@@ -51,7 +51,7 @@ def dt_value(value):
 
 
 def db_get(path):
-    return ok(requests.get(f"{SB}/rest/v1/{path}", headers=H, timeout=30)).json()
+    print("[db] GET start", flush=True)     response = ok(requests.get(f"{SB}/rest/v1/{path}", headers=H, timeout=30))     print(f"[db] GET done {response.status_code}", flush=True)     return response.json()
 
 
 def db_post(table, payload, representation=False):
