@@ -38,6 +38,7 @@ WINDOW = 180  # секунд: за это время фото и песню мо
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024
 seen, pending, last = set(), {}, {}
+seen_lock = threading.Lock()
 pair_attempts = {}
 pair_attempts_lock = threading.Lock()
 
@@ -51,14 +52,15 @@ def dt_value(value):
 
 
 def db_get(path):
-            return ok(requests.get(f"{SB}/rest/v1/{path}", headers=H, timeout=30)).json()
+    return ok(requests.get(f"{SB}/rest/v1/{path}", headers=H, timeout=15)).json()
 
 
 def db_post(table, payload, representation=False):
     headers = {**H}
     if representation:
         headers["Prefer"] = "return=representation"
-    return (lambda response: response.json() if response.content else None)(ok(requests.post(f"{SB}/rest/v1/{table}", headers=headers, json=payload, timeout=30)))
+    response = ok(requests.post(f"{SB}/rest/v1/{table}", headers=headers, json=payload, timeout=30))
+    return response.json() if response.content else None
 
 
 def db_patch(path, payload):
@@ -66,16 +68,24 @@ def db_patch(path, payload):
 
 
 def acct_for_telegram(telegram_id):
-    rows = db_get(f"sona_accounts?telegram_id=eq.{telegram_id}&select=id,login")
+    rows = db_get(f"sona_accounts?telegram_id=eq.{telegram_id}&select=id,login,username,avatar_key")
     return rows[0] if rows else None
 
 
-def create_account(telegram_id):
+def normalize_username(value):
+    return str(value or "").strip().lstrip("@").lower()
+
+
+def valid_username(value):
+    return bool(re.fullmatch(r"[\w-]{3,24}", value or "", flags=re.UNICODE))
+
+
+def create_account(telegram_id, username):
     while True:
         login = f"{secrets.randbelow(900000) + 100000}"
         if not db_get(f"sona_accounts?login=eq.{login}&select=id"):
             break
-    rows = db_post("sona_accounts", {"telegram_id": telegram_id, "login": login}, True)
+    rows = db_post("sona_accounts", {"telegram_id": telegram_id, "login": login, "username": username}, True)
     return rows[0]
 
 
@@ -87,6 +97,44 @@ def issue_pair_code(account):
         "pair_code_expires": expiry,
     })
     return code
+
+
+def send_account_ready(chat, uid, account, created=False):
+    # Повторный /start владельца также подхватывает старые записи,
+    # если они остались без account_id после предыдущего запуска.
+    if LEGACY_OWNER and uid == LEGACY_OWNER:
+        db_patch(f"songs?account_id=is.null", {"account_id": account["id"]})
+        db_patch(f"albums?account_id=is.null", {"account_id": account["id"]})
+    code = issue_pair_code(account)
+    site_line = f"\n\nСайт: {PLAYER}" if PLAYER else ""
+    status = "Аккаунт создан ✅" if created else "Аккаунт готов ✅"
+    say(chat, f"{status}\n\nЛогин: {account['username']}\nКод: {code}\n\nВведи их на сайте. Код одноразовый и действует 10 минут. На новом устройстве снова нажми /start.{site_line}", MENU)
+
+
+def signed_urls(paths, seconds=86400):
+    paths = list(dict.fromkeys(path for path in paths if path))
+    if not paths:
+        return {}
+    r = ok(requests.post(
+        f"{SB}/storage/v1/object/sign/music",
+        headers=H,
+        json={"expiresIn": seconds, "paths": paths},
+        timeout=15,
+    ))
+    results = r.json()
+    urls = {}
+    for fallback_path, item in zip(paths, results):
+        path = item.get("path") or fallback_path
+        signed = item.get("signedURL")
+        if not signed:
+            raise RuntimeError(f"Не удалось подписать объект Storage: {path}")
+        if signed.startswith("http"):
+            urls[path] = signed
+        elif signed.startswith("/storage/v1/"):
+            urls[path] = SB + signed
+        else:
+            urls[path] = f"{SB}/storage/v1{signed}"
+    return urls
 
 
 def session_account():
@@ -105,7 +153,7 @@ def cors(response):
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Vary"] = "Origin"
         response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
-        response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
     return response
 
 
@@ -124,11 +172,12 @@ def api_pair():
             return {"error": "Слишком много попыток. Попробуй позже."}, 429
         pair_attempts[ip].append(now)
     body = request.get_json(silent=True) or {}
-    login, code = str(body.get("login", "")), str(body.get("code", ""))
-    if not (login.isdigit() and len(login) == 6 and code.isdigit() and len(code) == 6):
-        return {"error": "Проверь логин и код."}, 400
+    username = normalize_username(body.get("login", body.get("username", "")))
+    code = str(body.get("code", "")).strip()
+    if not (valid_username(username) and code.isdigit() and len(code) == 6):
+        return {"error": "Введи ник и шестизначный код из Telegram."}, 400
     try:
-        rows = db_get(f"sona_accounts?login=eq.{login}&select=id,pair_code_hash,pair_code_expires,login")
+        rows = db_get(f"sona_accounts?username=eq.{username}&select=id,login,username,avatar_key,pair_code_hash,pair_code_expires")
         if not rows:
             return {"error": "Неверный логин или код."}, 401
         account = rows[0]
@@ -148,10 +197,58 @@ def api_pair():
         token = secrets.token_urlsafe(32)
         expires = (datetime.now(timezone.utc) + timedelta(days=180)).isoformat()
         db_post("sona_sessions", {"account_id": account["id"], "token_hash": hashlib.sha256(token.encode()).hexdigest(), "expires_at": expires})
-        return {"token": token, "expires_at": expires, "login": account["login"]}
+        return {
+            "token": token,
+            "expires_at": expires,
+            "login": account["login"],
+            "username": account["username"],
+            "avatar_key": account.get("avatar_key") or "headphones",
+        }
     except Exception:
         traceback.print_exc()
         return {"error": "Не удалось выполнить вход. Попробуй позже."}, 503
+
+
+@app.get("/api/me")
+def api_me():
+    account_id, error = require_account()
+    if error:
+        return error
+    try:
+        rows = db_get(f"sona_accounts?id=eq.{account_id}&select=username,avatar_key")
+        if not rows:
+            return {"error": "Аккаунт не найден."}, 404
+        return rows[0]
+    except Exception:
+        traceback.print_exc()
+        return {"error": "Не удалось загрузить профиль."}, 503
+
+
+@app.put("/api/me")
+def api_update_me():
+    account_id, error = require_account()
+    if error:
+        return error
+    body = request.get_json(silent=True) or {}
+    username = normalize_username(body.get("username"))
+    avatar_key = str(body.get("avatar_key") or "")
+    if not valid_username(username):
+        return {"error": "Ник: 3–24 символа, буквы, цифры, _ или -."}, 400
+    if avatar_key not in {"headphones", "music", "vinyl", "note", "star", "moon"}:
+        return {"error": "Выбери аватар из списка."}, 400
+    try:
+        rows = db_patch(f"sona_accounts?id=eq.{account_id}", {"username": username, "avatar_key": avatar_key})
+        if not rows:
+            return {"error": "Не удалось сохранить профиль."}, 503
+        return {"username": username, "avatar_key": avatar_key}
+    except RuntimeError as err:
+        if "Supabase 409" in str(err):
+            return {"error": "Такой ник уже занят. Придумай другой."}, 409
+        traceback.print_exc()
+        return {"error": "Не удалось сохранить профиль."}, 503
+    except Exception:
+        traceback.print_exc()
+        return {"error": "Не удалось сохранить профиль."}, 503
 
 
 @app.post("/api/auth/logout")
@@ -180,8 +277,16 @@ def api_songs():
     try:
         albums = db_get(f"albums?account_id=eq.{account_id}&select=id,title,artist,cover_path&order=id.asc")
         songs = db_get(f"songs?account_id=eq.{account_id}&select=id,title,artist,audio_path,cover_path,duration,album_id,track_no&order=id.asc")
+        account = db_get(f"sona_accounts?id=eq.{account_id}&select=username,avatar_key")
         indexed = {a["id"]: a for a in albums}
-        return {"songs": [{**s, "audio_url": signed_url(s["audio_path"]), "cover_url": signed_url(s.get("cover_path") or (indexed[s["album_id"]].get("cover_path") if s.get("album_id") in indexed else None))} for s in songs], "albums": [{**a, "cover_url": signed_url(a.get("cover_path"))} for a in albums]}
+        cover_paths = [s.get("cover_path") or (indexed[s["album_id"]].get("cover_path") if s.get("album_id") in indexed else None) for s in songs]
+        paths = [s.get("audio_path") for s in songs] + cover_paths + [a.get("cover_path") for a in albums]
+        urls = signed_urls(paths)
+        return {
+            "songs": [{**s, "audio_url": urls.get(s["audio_path"], ""), "cover_url": urls.get(cover_paths[i], "")} for i, s in enumerate(songs)],
+            "albums": [{**a, "cover_url": urls.get(a.get("cover_path"), "")} for a in albums],
+            "profile": account[0] if account else {"username": "", "avatar_key": "headphones"},
+        }
     except Exception:
         traceback.print_exc()
         return {"error": "Не удалось загрузить медиатеку."}, 503
@@ -465,20 +570,14 @@ def process(u):
         say(chat, "Для личной медиатеки открой бота в личных сообщениях.")
         return
     text = (msg.get("text") or "").strip()
-    print(f"[update] from={uid} text={text[:40]!r}", flush=True)
+    print(f"[update] message received; command={text.startswith('/')}", flush=True)
     if text.startswith("/start"):
         try:
             account = acct_for_telegram(uid)
             if not account:
-                account = create_account(uid)
-            # Повторный /start владельца также подхватывает старые записи,
-            # если они остались без account_id после предыдущего запуска.
-            if LEGACY_OWNER and uid == LEGACY_OWNER:
-                db_patch(f"songs?account_id=is.null", {"account_id": account["id"]})
-                db_patch(f"albums?account_id=is.null", {"account_id": account["id"]})
-            code = issue_pair_code(account)
-            site_line = f"\n\nСайт: {PLAYER}" if PLAYER else ""
-            say(chat, f"Аккаунт готов ✅\n\nЛогин: {account['login']}\nКод: {code}\n\nВведи их на сайте. Код одноразовый и действует 10 минут. Для входа на новом устройстве снова нажми /start.{site_line}", MENU)
+                say(chat, "Привет! Это бот SONA 🎧\n\nЯ помогу добавлять песни и обложки, собирать альбомы и управлять личной медиатекой на сайте.\n\nЧтобы создать аккаунт, отправь свой ник: от 3 до 24 букв, цифр, _ или -. Ники должны быть уникальными.")
+                return
+            send_account_ready(chat, uid, account)
         except Exception:
             traceback.print_exc()
             say(chat, "Не удалось подготовить вход. Попробуй ещё раз позже.")
@@ -490,7 +589,25 @@ def process(u):
         say(chat, "Сервис временно недоступен. Попробуй позже.")
         return
     if not account:
-        say(chat, "Сначала нажми /start, чтобы создать аккаунт.")
+        if text.startswith("/"):
+            say(chat, "Сначала нажми /start, чтобы начать регистрацию.")
+            return
+        username = normalize_username(text)
+        if not valid_username(username):
+            say(chat, "Ник должен быть длиной 3–24 символа и содержать только буквы, цифры, _ или -. Попробуй ещё раз.")
+            return
+        try:
+            account = create_account(uid, username)
+            send_account_ready(chat, uid, account, created=True)
+        except RuntimeError as err:
+            if "Supabase 409" in str(err):
+                say(chat, "Такой ник уже существует. Придумай другой и отправь его сюда.")
+            else:
+                traceback.print_exc()
+                say(chat, "Не удалось создать аккаунт из-за временной ошибки. Попробуй ещё раз.")
+        except Exception:
+            traceback.print_exc()
+            say(chat, "Не удалось создать аккаунт из-за временной ошибки. Попробуй ещё раз.")
         return
     account_id = account["id"]
     if text.startswith("/ping"):
@@ -545,12 +662,14 @@ def hook():
         return "no", 403
     u = request.get_json(force=True)
     uid = u.get("update_id")
-    if uid in seen:
-        return "ok"
-    seen.add(uid)
-    if len(seen) > 500:
-        seen.clear()
-    print(f"[hook] получил update {uid}", flush=True)
+    with seen_lock:
+        if uid in seen:
+            return "ok"
+        seen.add(uid)
+        if len(seen) > 500:
+            seen.clear()
+            seen.add(uid)
+    print(f"[hook] update={uid} received", flush=True)
     # Отвечаем прямо внутри запроса: на бесплатном Render фоновые потоки
     # после ответа серверу могут «замирать», и бот молчит.
     safe_process(u)
